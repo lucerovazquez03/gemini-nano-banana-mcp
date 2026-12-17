@@ -95,8 +95,14 @@ async function main() {
       }
       if (msg.method === 'Browser.downloadProgress') {
         if (msg.params.state === 'completed') {
-          const name = cdp._suggested || msg.params.guid;
-          resolve(path.join(DOWNLOAD_DIR, name));
+          // Browser.setDownloadBehavior allowAndName saves as GUID; prefer actual guid file
+          const guidName = msg.params.guid;
+          const suggested = cdp._suggested;
+          const guidPath = guidName ? path.join(DOWNLOAD_DIR, guidName) : null;
+          const suggestedPath = suggested ? path.join(DOWNLOAD_DIR, suggested) : null;
+          if (guidPath && fs.existsSync(guidPath)) resolve(guidPath);
+          else if (suggestedPath && fs.existsSync(suggestedPath)) resolve(suggestedPath);
+          else resolve(guidPath || suggestedPath || null);
         } else if (msg.params.state === 'canceled') {
           resolve(null);
         }
@@ -304,15 +310,31 @@ async function main() {
 
     let finalPath = result;
     if (!finalPath) {
-      // fallback: look for newest image in download dir
-      const before = Date.now() - 120000;
+      // fallback: look for newest file in download dir (any recent image-like file)
+      const started = Date.now() - 180000;
       const files = fs.readdirSync(DOWNLOAD_DIR).map(n => path.join(DOWNLOAD_DIR, n))
-        .filter(p => /\.(png|jpe?g|webp)$/i.test(p))
-        .map(p => ({p, t: fs.statSync(p).mtimeMs}))
-        .filter(x => x.t >= before)
+        .filter(p => { try { return fs.statSync(p).isFile(); } catch { return false; } })
+        .filter(p => /\.(png|jpe?g|webp)$/i.test(p) || /Gemini_Generated_Image/i.test(path.basename(p)) || /^[0-9a-f-]{20,}$/i.test(path.basename(p)))
+        .map(p => ({p, t: fs.statSync(p).mtimeMs, sz: fs.statSync(p).size}))
+        .filter(x => x.t >= started && x.sz > 1000)
         .sort((a,b)=>b.t-a.t);
       if (files[0]) finalPath = files[0].p;
     }
+
+    // Wait until file exists and size is stable (don't close before download finishes)
+    if (finalPath) {
+      for (let i=0;i<30;i++) {
+        if (fs.existsSync(finalPath)) {
+          const s1 = fs.statSync(finalPath).size;
+          await sleep(1000);
+          const s2 = fs.existsSync(finalPath) ? fs.statSync(finalPath).size : 0;
+          if (s1 > 1000 && s1 === s2) break;
+        } else {
+          await sleep(1000);
+        }
+      }
+    }
+
     if (!finalPath || !fs.existsSync(finalPath)) throw new Error('Download not found in ' + DOWNLOAD_DIR);
     log('downloaded:', finalPath);
 
