@@ -78,13 +78,9 @@ async function main() {
   await cdp.open;
   log('connected to CDP');
 
-  // Create a separate window so Gemini renders reliably (background tabs can throttle SPA).
-  // We restore focus to the previous tab afterwards to minimize disruption.
-  const targetsBefore = await cdp.send('Target.getTargets');
-  const prevId = (targetsBefore.targetInfos || []).find(t => t.type === 'page' && (t.url.startsWith('http') || t.url.startsWith('https')));
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, width: 1100, height: 800, background: false });
+  // Create a separate window so Gemini renders reliably.
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, width: 1100, height: 800 });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  try { if (prevId) await cdp.send('Target.activateTarget', { targetId: prevId.targetId }); } catch {}
   log('window created');
 
   let downloadedPath = null;
@@ -159,6 +155,9 @@ async function main() {
       await cdp.send('Input.dispatchKeyEvent', { type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13, nativeVirtualKeyCode:13 }, sessionId);
     }
     log('prompt sent; waiting for image generation...');
+    // Give Gemini time to load, then focus the tab so it renders (user asked for this)
+    await sleep(10000);
+    try { await cdp.send('Target.activateTarget', { targetId }); log('focused tab'); } catch {}
 
     // wait for generated image (look for download/share/more options)
     const deadline = Date.now() + TIMEOUT;
@@ -229,47 +228,72 @@ async function main() {
     };
 
     let downloadClicked = false;
-    // ensure tab is rendered (Gemini may pause in background)
-    try { await cdp.send('Target.activateTarget', { targetId }); await sleep(400); } catch {}
+    try { await cdp.send('Target.activateTarget', { targetId }); } catch {}
+    await sleep(500);
 
-    // try direct download button
-    const direct = await findAndClick(['descargar imagen','download image','download full size'], 'button,[role="button"]');
-    if (direct) { downloadClicked = true; log('download click (direct):', direct); }
-
-    if (!downloadClicked) {
-      // try all "más opciones" / "more options" buttons until one yields a Download menuitem
-      const moreCountRes = await cdp.send('Runtime.evaluate', {
-        expression: `(() => [...document.querySelectorAll('button,[role="button"]').entries()].filter(([,el])=>{ const l=(el.getAttribute('aria-label')||el.innerText||'').trim().toLowerCase(); const r=el.getBoundingClientRect(); const s=getComputedStyle(el); return (l==='más opciones'||l==='more options') && r.width>0&&r.height>0&&s.visibility!=='hidden'; }).length)`,
-        returnByValue:true
+    const tryDownload = async () => {
+      // find "Más opciones" (image menu) - prefer exact match, avoid "Mostrar más opciones"
+      const pos = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const btns = [...document.querySelectorAll('button,[role="button"]')];
+          // prefer exact "Más opciones" / "More options"
+          const scored = btns.map(el => {
+            const l=(el.getAttribute('aria-label')||el.innerText||'').trim().toLowerCase();
+            const r=el.getBoundingClientRect(); const s=getComputedStyle(el);
+            const visible = r.width>0&&r.height>0&&s.visibility!=='hidden';
+            let score = -1;
+            if (l==='más opciones' || l==='more options') score = 10;
+            else if (l.includes('más opciones') || l.includes('more options')) score = 5;
+            return {el,l,r,visible,score};
+          }).filter(x=>x.visible && x.score>0).sort((a,b)=>b.score-a.score);
+          const pick = scored[0];
+          if (!pick) return null;
+          return {x:pick.r.x+pick.r.width/2, y:pick.r.y+pick.r.height/2, label:pick.l, count:scored.length};
+        })()`,
+        returnByValue: true,
       }, sessionId);
-      const n = moreCountRes.result?.value || 0;
-      log('more-options buttons found:', n);
-      for (let i=0;i<n;i++) {
-        const pos = await cdp.send('Runtime.evaluate', {
-          expression: `(() => { const els=[...document.querySelectorAll('button,[role="button"]')].filter(el=>{ const l=(el.getAttribute('aria-label')||el.innerText||'').trim().toLowerCase(); const r=el.getBoundingClientRect(); const s=getComputedStyle(el); return (l==='más opciones'||l==='more options') && r.width>0&&r.height>0&&s.visibility!=='hidden'; }); const el=els[${Number(i)}]; if(!el) return null; const r=el.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2,label:(el.getAttribute('aria-label')||el.innerText||'').trim()}; })()`,
-          returnByValue:true
-        }, sessionId);
-        const v = pos.result?.value;
-        if (!v) continue;
-        log('clicking more-options:', v.label, v.x, v.y);
-        await cdpClickAt(v.x, v.y);
-        await sleep(1000);
-        const dl = await findAndClick(['descargar','download'], '[role="menuitem"],button,[role="button"]');
-        if (dl) { downloadClicked = true; log('download click (menu):', dl); break; }
+      const btn = pos.result?.value;
+      if (!btn) { log('no more-options button found'); return false; }
+      log('clicking more-options:', btn.label, `(${btn.count} candidates)`);
+      await cdpClickAt(btn.x, btn.y);
+      await sleep(1200);
+
+      // click Descargar menuitem
+      const dl = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const items=[...document.querySelectorAll('[role="menuitem"], [role="menu"] button, button, li')];
+          for(const el of items){
+            const l=(el.getAttribute('aria-label')||el.innerText||'').trim().toLowerCase();
+            const r=el.getBoundingClientRect(); const s=getComputedStyle(el);
+            if(r.width>0&&r.height>0&&s.visibility!=='hidden' && (l==='descargar' || l==='download' || l==='descargar imagen' || l==='download image')){
+              return {x:r.x+r.width/2, y:r.y+r.height/2, label:l};
+            }
+          }
+          return null;
+        })()`,
+        returnByValue: true,
+      }, sessionId);
+      const item = dl.result?.value;
+      if (!item) {
+        log('download menuitem not found after opening menu');
         // close menu
         await cdp.send('Input.dispatchKeyEvent', { type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27, nativeVirtualKeyCode:27 }, sessionId);
         await cdp.send('Input.dispatchKeyEvent', { type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27, nativeVirtualKeyCode:27 }, sessionId);
-        await sleep(300);
+        return false;
       }
+      log('clicking download:', item.label);
+      await cdpClickAt(item.x, item.y);
+      return true;
+    };
+
+    downloadClicked = await tryDownload();
+    if (!downloadClicked) {
+      log('retrying download in 10s...');
+      await sleep(10000);
+      try { await cdp.send('Target.activateTarget', { targetId }); } catch {}
+      await sleep(500);
+      downloadClicked = await tryDownload();
     }
-
-    // restore previous tab after download click
-    try {
-      const targetsNow = await cdp.send('Target.getTargets');
-      const prevId = (targetsNow.targetInfos || []).find(t => t.type === 'page' && t.targetId !== targetId && (t.url.startsWith('http') || t.url.startsWith('https')));
-      if (prevId) await cdp.send('Target.activateTarget', { targetId: prevId.targetId });
-    } catch {}
-
     if (!downloadClicked) throw new Error('Could not find download control');
 
     // wait for download
