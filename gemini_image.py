@@ -66,14 +66,34 @@ def wait_for_new_file(directory: Path, before: set[Path], timeout_s: int) -> Pat
     raise TimeoutError(f"No new image downloaded in {directory} within {timeout_s}s")
 
 
+def js_click_by_text(page, texts, role=None):
+    # Click via JS to avoid stealing OS window focus.
+    return page.evaluate(
+        """({texts, role}) => {
+          const needle = texts.map(t => t.toLowerCase());
+          const els = Array.from(document.querySelectorAll(role ? `[role="${role}"]` : 'button,[role="button"],[role="menuitem"]'));
+          for (const el of els) {
+            const label = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+            if (!label) continue;
+            if (needle.some(t => label === t || label.includes(t))) {
+              const r = el.getBoundingClientRect();
+              const style = window.getComputedStyle(el);
+              if (r.width > 0 && r.height > 0 && style.visibility !== 'hidden') { el.click(); return label; }
+            }
+          }
+          return null;
+        }""",
+        {"texts": texts, "role": role},
+    )
+
+
 def dismiss_popup(page) -> None:
     # Gemini sometimes shows a promo dialog; "Ahora no" / "No thanks"
     for label in ["Ahora no", "No thanks", "Not now", "No, gracias"]:
         try:
-            btn = page.get_by_role("button", name=label, exact=False)
-            if btn.count() > 0 and btn.first.is_visible():
-                btn.first.click(timeout=2000)
-                log(f"dismissed popup: {label}")
+            clicked = js_click_by_text(page, [label], role="button")
+            if clicked:
+                log(f"dismissed popup: {clicked}")
                 time.sleep(1)
                 return
         except Exception:
@@ -87,7 +107,26 @@ def generate_image(prompt: str, cdp_url: str, download_dir: Path, timeout_s: int
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(cdp_url)
         context = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = context.new_page()
+        # create tab in background (avoid stealing focus)
+        page = None
+        try:
+            anchor = context.pages[0] if context.pages else context.new_page()
+            cdp = context.new_cdp_session(anchor)
+            target = cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+            target_id = target["targetId"]
+            for cand in context.pages:
+                try:
+                    s = context.new_cdp_session(cand)
+                    info = s.send("Target.getTargetInfo")
+                    if info["targetInfo"]["targetId"] == target_id:
+                        page = cand
+                        break
+                except Exception:
+                    pass
+        except Exception:
+            page = None
+        if page is None:
+            page = context.new_page()
         try:
             log(f"opening Gemini: {GEMINI_URL}")
             page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=60000)
@@ -173,44 +212,79 @@ def generate_image(prompt: str, cdp_url: str, download_dir: Path, timeout_s: int
                 except Exception:
                     pass
 
-            if not downloaded:
-                # Open "Más opciones" menu on the generated image
-                for name in ["Más opciones", "More options"]:
+            def _click_download():
+                # Try direct download button first
+                for name in ["Descargar imagen", "Download image", "Descargar foto", "Download photo", "Download full size"]:
                     try:
                         b = page.get_by_role("button", name=name, exact=False)
                         if b.count() > 0 and b.first.is_visible():
                             b.first.click(timeout=3000)
-                            page.wait_for_timeout(1000)
-                            break
+                            return True
                     except Exception:
                         pass
-                # Click Download menuitem
-                for name in ["Descargar", "Download", "Descargar imagen", "Download image"]:
+                # Open "Más opciones" menu on the generated image (prefer image-card menu)
+                for name in ["Más opciones", "More options"]:
                     try:
-                        mi = page.get_by_role("menuitem", name=name, exact=False)
-                        if mi.count() > 0 and mi.first.is_visible():
-                            mi.first.click(timeout=3000)
-                            downloaded = True
-                            break
+                        btns = page.get_by_role("button", name=name, exact=False)
+                        for i in range(btns.count()):
+                            b = btns.nth(i)
+                            if b.is_visible():
+                                b.click(timeout=3000)
+                                page.wait_for_timeout(800)
+                                # Click Download menuitem
+                                for mname in ["Descargar", "Download", "Descargar imagen", "Download image"]:
+                                    try:
+                                        mi = page.get_by_role("menuitem", name=mname, exact=False)
+                                        if mi.count() > 0 and mi.first.is_visible():
+                                            mi.first.click(timeout=3000)
+                                            return True
+                                    except Exception:
+                                        pass
+                                # close menu if not found, try next
+                                page.keyboard.press("Escape")
+                                page.wait_for_timeout(300)
                     except Exception:
                         pass
-                if not downloaded:
-                    # fallback: button named Descargar
-                    for name in ["Descargar", "Download"]:
-                        try:
-                            b = page.get_by_role("button", name=name, exact=False)
-                            if b.count() > 0 and b.first.is_visible():
-                                b.first.click(timeout=3000)
-                                downloaded = True
-                                break
-                        except Exception:
-                            pass
+                # fallback: any visible Descargar button
+                for name in ["Descargar", "Download"]:
+                    try:
+                        b = page.get_by_role("button", name=name, exact=False)
+                        if b.count() > 0 and b.first.is_visible():
+                            b.first.click(timeout=3000)
+                            return True
+                    except Exception:
+                        pass
+                return False
 
-            if not downloaded:
-                raise RuntimeError("Could not find download control")
-
-            image_path = wait_for_new_file(download_dir, before, timeout_s=60)
-            log(f"downloaded: {image_path}")
+            image_path = None
+            # Prefer Playwright download capture (works over CDP)
+            try:
+                with page.expect_download(timeout=30000) as dl_info:
+                    if not _click_download():
+                        raise RuntimeError("Could not find download control")
+                dl = dl_info.value
+                suggested = dl.suggested_filename or "gemini-image.png"
+                # save to download_dir
+                target = download_dir / suggested
+                # avoid overwrite
+                if target.exists():
+                    stem, suf = target.stem, target.suffix
+                    target = download_dir / f"{stem}-{int(time.time())}{suf}"
+                dl.save_as(str(target))
+                image_path = target
+                log(f"downloaded: {image_path}")
+            except PWTimeout:
+                # Fallback: watch filesystem (click may have happened but download event not captured)
+                log("playwright download event timeout; falling back to filesystem watch")
+                image_path = wait_for_new_file(download_dir, before, timeout_s=60)
+                log(f"downloaded (fs): {image_path}")
+            except RuntimeError:
+                raise
+            except Exception as e:
+                # last fallback: filesystem
+                log(f"download capture failed ({e}); falling back to filesystem watch")
+                image_path = wait_for_new_file(download_dir, before, timeout_s=60)
+                log(f"downloaded (fs): {image_path}")
 
             if out:
                 out.parent.mkdir(parents=True, exist_ok=True)
