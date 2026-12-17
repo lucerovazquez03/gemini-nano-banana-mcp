@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+output/
+*.jpg
+*.png
+*.webp
+.DS_Store
