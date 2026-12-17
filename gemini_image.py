@@ -146,28 +146,52 @@ def generate_image(prompt: str, cdp_url: str, download_dir: Path, timeout_s: int
                 page.wait_for_timeout(2500)
                 dismiss_popup(page)
 
-            # Find prompt textbox
-            textbox = page.get_by_role("textbox", name="Introduce una petición para Gemini")
-            if textbox.count() == 0:
-                textbox = page.locator('div[role="textbox"], textarea, [contenteditable="true"]').first
-            textbox.first.click(timeout=10000)
-            textbox.first.fill(prompt)
+            # Find prompt textbox and fill via JS (avoid OS focus steal)
+            filled = page.evaluate(
+                """(prompt) => {
+                  const selectors = [
+                    'div[role="textbox"][aria-label*="Gemini"]',
+                    'div[role="textbox"][aria-label*="petición"]',
+                    'rich-textarea div[role="textbox"]',
+                    'div[role="textbox"]',
+                    'textarea',
+                    '[contenteditable="true"]'
+                  ];
+                  let el = null;
+                  for (const sel of selectors) { el = document.querySelector(sel); if (el) break; }
+                  if (!el) return false;
+                  el.focus();
+                  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                    el.value = prompt;
+                    el.dispatchEvent(new Event('input', {bubbles:true}));
+                    el.dispatchEvent(new Event('change', {bubbles:true}));
+                  } else {
+                    document.execCommand('selectAll', false, null);
+                    document.execCommand('insertText', false, prompt);
+                    if ((el.innerText || '').trim() !== prompt.trim()) {
+                      el.textContent = prompt;
+                      el.dispatchEvent(new InputEvent('input', {inputType:'insertText', data: prompt, bubbles:true}));
+                    }
+                  }
+                  return true;
+                }""",
+                prompt,
+            )
+            if not filled:
+                raise RuntimeError("Could not find Gemini prompt textbox")
             log("prompt filled")
+            page.wait_for_timeout(500)
 
-            # Send
-            sent = False
-            for name in ["Enviar mensaje", "Send message", "Enviar"]:
+            # Send via JS click (avoid focus)
+            sent = js_click_by_text(page, ["Enviar mensaje", "Send message", "Enviar"], role="button")
+            if not sent:
                 try:
-                    btn = page.get_by_role("button", name=name, exact=False)
-                    if btn.count() > 0 and btn.first.is_visible():
-                        btn.first.click(timeout=5000)
-                        sent = True
-                        break
+                    page.keyboard.press("Enter")
+                    sent = "enter"
                 except Exception:
                     pass
             if not sent:
-                # fallback: press Enter
-                page.keyboard.press("Enter")
+                raise RuntimeError("Could not find Send button")
             log("prompt sent; waiting for image generation...")
 
             # Wait for a generated image to appear. Gemini shows generated image cards/buttons.
